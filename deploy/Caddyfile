@@ -1,0 +1,16 @@
+{
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$REWARDS_DOMAIN} {
+	bind tcp6/[::]
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	reverse_proxy 127.0.0.1:{$REWARDS_PORT:3210}
+}

@@ -1,0 +1,75 @@
+家庭积分操作说明
+更新日期 2026-11-29
+
+这份说明适用于存放 D:\Rewards 的 Windows 电脑。内网试用使用试验数据库 FamilyRewardsLanTest。
+
+一、在 Windows 电脑上启动
+
+1. 在这台电脑的浏览器打开 http://192.168.0.13:3210/healthz
+   看到 {"ok":true} 表示服务已在运行，可以直接去第二节。
+
+2. 如果打不开，按 Win 键，输入 PowerShell，打开 Windows PowerShell。
+   将下面整段粘贴到 PowerShell，按回车执行。
+
+Set-Location 'D:\Rewards'
+$env:REWARDS_SQL_DATABASE = 'FamilyRewardsLanTest'
+$env:REWARDS_LAN_IP = '192.168.0.13'
+$env:REWARDS_PORT = '3210'
+Remove-Item Env:REWARDS_PUBLIC_ORIGIN -ErrorAction SilentlyContinue
+& 'C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' .\src\server.mjs
+
+3. PowerShell 显示「内网入口 http://192.168.0.13:3210」后，再打开健康检查确认。
+   从这个窗口启动时，请保持窗口打开。需要停止时，回到这个窗口按 Ctrl+C。
+   重启时再次执行上面的命令。
+
+二、在手机或另一台电脑上使用
+
+1. 手机连接家庭 Wi-Fi，另一台电脑接入同一局域网。
+2. 在浏览器地址栏打开对应入口。
+
+   子女端    http://192.168.0.13:3210/
+   家长端    http://192.168.0.13:3210/parent/
+   管理后台  http://192.168.0.13:3210/admin/
+   阅读书房  http://192.168.0.13:3210/reading/
+
+3. 在服务器电脑上打开 D:\Rewards\data\试验账号.txt，按入口选择账号。
+   阅读书房使用子女账号。
+4. 验证记账时，用子女账号登录，点「记一笔」，填写任务名称和积分，
+   确认完成日期与时间，点「保存任务」。家长登录后可在「任务记录」里查看。
+
+三、电脑能打开，手机打不开
+
+先确认手机接入同一局域网，并在服务器上确认健康检查仍正常。
+如果手机依然连不上，需要在服务器上允许家庭网络访问 3210 端口。
+
+1. 在服务器上按 Win 键，搜索 PowerShell，右键选「以管理员身份运行」。
+2. 在打开的管理员 PowerShell 粘贴下面整段，按回车。
+
+New-NetFirewallRule -Name FamilyRewardsLan3210 -DisplayName '家庭积分局域网试用' `
+  -Direction Inbound -Action Allow -Protocol TCP -Profile Private `
+  -LocalAddress 192.168.0.13 -LocalPort 3210 -RemoteAddress 192.168.0.0/24
+
+3. 用手机打开 http://192.168.0.13:3210/healthz
+   看到 {"ok":true} 后，打开第二节的入口。
+
+首次安装、换电脑或重新初始化试验数据库时，参见同文件夹里的 README.md，
+查看「本机使用」和「局域网试用」。
+
+四、从 GitHub 获取源码
+
+1. 在 Windows 电脑的浏览器打开 https://github.com/zsy2009/Rewards
+   用有仓库访问权限的 GitHub 账号登录，看到 README.md 和 src 文件夹即表示可以访问。
+2. 在已安装 Git 的 Windows 电脑上打开 PowerShell，切换到准备存放项目的上一级目录。
+   执行下面三行。如果 Git 提示登录，使用同一个有仓库访问权限的账号。
+
+git clone https://github.com/zsy2009/Rewards.git
+Set-Location .\Rewards
+git status --short --branch
+
+3. 看到 ## main...origin/main 表示已克隆成功。首次运行请看 README.md 的「本机使用」，
+   把命令中的 D:\Rewards 换成实际项目路径。
+
+更新记录
+
+2026-11-29 记录当前内网试用的 PowerShell 启动、停止、手机访问、登录和防火墙操作。
+2026-11-29 项目源码上传到 GitHub 私有仓库，补充源码获取和克隆验证步骤。

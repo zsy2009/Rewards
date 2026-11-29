@@ -1,0 +1,24 @@
+{
+  "name": "family-rewards",
+  "private": true,
+  "type": "module",
+  "allowScripts": {
+    "msnodesqlv8": true
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "migrate": "node src/migrate.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@lingo-reader/mobi-parser": "0.4.7",
+    "cheerio": "1.2.0",
+    "msnodesqlv8": "6.2.2",
+    "mssql": "12.8.1",
+    "pdfjs-dist": "6.5.438",
+    "yauzl": "3.4.0"
+  }
+}
