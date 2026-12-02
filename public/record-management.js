@@ -105,7 +105,7 @@ export function recordTaskForm(data, task, ui) {
     <div class="field-row">
       ${task.vocabularyKind ? `<input type="hidden" name="category" value="${task.category}">${field('类别', '<input value="外语学习" readonly>')}`
         : field('类别', `<select name="category">${filterOptions(categoryNames, task.category)}</select>`)}
-      ${field('任务积分', `<input type="number" name="points" min="0" max="10000" step="1" value="${task.points}" required>`)}
+      ${field('任务积分', `<input type="number" name="points" min="0" max="${Math.max(10_000, task.points)}" step="1" value="${task.points}" required>`)}
     </div>
     <div data-other-label ${task.category === 'other' ? '' : 'hidden'}>
       ${field('自定义类别', `<input name="otherLabel" maxlength="40" value="${html(task.otherLabel)}" ${task.category !== 'other' ? 'disabled' : ''}>`)}

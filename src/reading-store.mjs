@@ -26,8 +26,9 @@ function totals(db, childId) {
 }
 
 async function bookFor(db, childId, bookId) {
-  const book = await first(db, `SELECT ${bookFields} FROM dbo.reading_books b WHERE b.id = @bookId AND b.child_id = @childId`,
-    { bookId, childId });
+  const book = await first(db, `
+    SELECT ${bookFields} FROM dbo.reading_books b WHERE b.id = @bookId AND b.child_id = @childId AND b.deleted_at IS NULL
+  `, { bookId, childId });
   if (!book) throw new RequestError(404, '书架里没有这本书。');
   return book;
 }
@@ -56,6 +57,7 @@ function insertChapters(db, bookId, chapters) {
 async function completeChapters(db, bookId, firstPage, lastPage) {
   const result = await query(db, `
     INSERT INTO dbo.reading_chapter_reads (book_id, first_page)
+    OUTPUT inserted.first_page AS firstPage
     SELECT c.book_id, c.first_page FROM dbo.reading_chapters c
     WHERE c.book_id = @bookId AND c.first_page <= @lastPage AND c.last_page >= @firstPage
       AND NOT EXISTS (SELECT 1 FROM dbo.reading_chapter_reads r WHERE r.book_id = c.book_id AND r.first_page = c.first_page)
@@ -64,7 +66,7 @@ async function completeChapters(db, bookId, firstPage, lastPage) {
         WHERE p.book_id = c.book_id AND p.page_number BETWEEN c.first_page AND c.last_page
       )
   `, { bookId, firstPage, lastPage });
-  return result.rowsAffected[0];
+  return result.recordset.map(({ firstPage }) => firstPage);
 }
 
 async function newReadPages(db, bookId, firstPage, lastPage) {
@@ -93,13 +95,94 @@ function savePosition(db, bookId, page, at) {
     { page, bookId, now: at.toISOString() });
 }
 
+function appendRange(ranges, first, last) {
+  const previous = ranges.at(-1);
+  if (previous && first <= previous.last + 1) previous.last = Math.max(previous.last, last);
+  else ranges.push({ first, last });
+}
+
+function rangeLabel(ranges, unit, limit) {
+  if (!ranges.length) return '';
+  let label = '';
+  for (const { first, last } of ranges) {
+    const part = (label ? '、' : '') + (first === last ? first : `${first}–${last}`);
+    if (label.length + part.length > limit) return `第 ${label} ${unit}等`;
+    label += part;
+  }
+  return `第 ${label} ${unit}`;
+}
+
+function readingNote(events, chapters, format, streak) {
+  const pages = [];
+  const chapterRanges = [];
+  const awardedChapters = new Set();
+  let words = 0;
+  for (const event of events) {
+    words += event.words;
+    if (event.firstPage) appendRange(pages, event.firstPage, event.lastPage);
+    if (event.chapterStarts) {
+      for (const start of JSON.parse(event.chapterStarts)) awardedChapters.add(start);
+    }
+  }
+  let range = 0;
+  for (const [index, { firstPage, lastPage }] of chapters.entries()) {
+    while (pages[range]?.last < firstPage) range += 1;
+    if (pages[range]?.first <= lastPage || awardedChapters.has(firstPage)) appendRange(chapterRanges, index + 1, index + 1);
+  }
+  return [
+    rangeLabel(pages, '页', 128), rangeLabel(chapterRanges, '章', 100),
+    words ? `${words} 字${format === 'paper' ? '（纸质书估算）' : ''}` : '',
+    streak >= 7 ? `连续 ${streak} 天` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function createReadingStore(pool, { requireActive, insertActivity }) {
   const write = (user, operation) => transaction(pool, 'Exclusive', async (db) => {
     await requireActive(db, user.id);
     return operation(db, user.id);
   });
 
-  async function record(db, childId, book, event, at) {
+  async function saveVisitActivity(db, childId, book, { visitId, eventId, points, streak, at }) {
+    const visit = { childId, bookId: book.id, visitId };
+    const link = await first(db, `SELECT TOP (1) activity_id AS id FROM dbo.reading_events
+      WHERE child_id = @childId AND book_id = @bookId AND visit_id = @visitId AND activity_id IS NOT NULL`, visit);
+    if (!link && !points) return;
+    const id = link?.id ?? randomUUID();
+    const events = await rows(db, `
+      SELECT first_page AS firstPage, last_page AS lastPage, words, chapter_starts AS chapterStarts
+      FROM dbo.reading_events WHERE child_id = @childId AND book_id = @bookId AND visit_id = @visitId
+      ORDER BY first_page
+    `, visit);
+    const note = readingNote(events, await chaptersFor(db, book.id), book.format, streak);
+    const day = at ? today(at) : null;
+    const time = at ? completionTime(at) : null;
+    if (link) {
+      await query(db, `
+        UPDATE a SET points = a.points + @points,
+          note = IIF(edits.note_changed = 1, a.note, @note),
+          day = IIF(edits.day_changed = 1, a.day, COALESCE(@day, a.day)),
+          completion_time = IIF(edits.time_changed = 1, a.completion_time, COALESCE(@time, a.completion_time))
+        FROM dbo.activities a
+        OUTER APPLY (
+          SELECT MAX(IIF(JSON_VALUE(before_data, '$.note') <> JSON_VALUE(after_data, '$.note'), 1, 0)) AS note_changed,
+            MAX(IIF(JSON_VALUE(before_data, '$.day') <> JSON_VALUE(after_data, '$.day'), 1, 0)) AS day_changed,
+            MAX(IIF(COALESCE(JSON_VALUE(before_data, '$.completionTime'), '') <>
+              COALESCE(JSON_VALUE(after_data, '$.completionTime'), ''), 1, 0)) AS time_changed
+          FROM dbo.admin_record_changes WHERE kind = 'task' AND target_id = a.id
+        ) edits WHERE a.id = @id AND a.child_id = @childId
+      `, { id, childId, points, note, day, time });
+    } else {
+      await insertActivity(db, childId, {
+        id, category: 'study', otherLabel: '', title: `阅读《${book.title.slice(0, 76).toWellFormed()}》`,
+        points, day, completionTime: time, note,
+      }, at.toISOString());
+    }
+    if (points) {
+      await query(db, 'UPDATE dbo.reading_events SET activity_id = @id WHERE id = @eventId', { id, eventId });
+    }
+  }
+
+  async function record(db, childId, book, { chapterStarts, ...event }, at) {
     const day = today(at);
     const previous = await totals(db, childId);
     const streak = readingStreak(previous, day, event.words > 0);
@@ -115,23 +198,48 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
     }
     await query(db, `
       INSERT INTO dbo.reading_events (id, child_id, book_id, visit_id, kind, first_page, last_page,
-        seconds, words, new_words, chapters, points, day, created_at)
+        seconds, words, new_words, chapters, points, day, created_at, chapter_starts)
       VALUES (@id, @childId, @bookId, @visitId, @kind, @firstPage, @lastPage,
-        @seconds, @words, @newWords, @chapters, @points, @day, @createdAt)
-    `, { ...event, bookId: book.id, childId, points, day, createdAt });
-    const details = [
-      event.words ? `${event.words} 字${book.format === 'paper' ? '（纸质书估算）' : ''}` : '',
-      event.chapters ? `完成 ${event.chapters} 章` : '',
-      streak >= 7 ? `连续 ${streak} 天` : '',
-    ].filter(Boolean).join(' · ');
-    for (let remaining = points; remaining > 0; remaining -= 10000) {
-      await insertActivity(db, childId, {
-        id: randomUUID(), category: 'study', otherLabel: '',
-        title: `阅读《${book.title.slice(0, 76).toWellFormed()}》`, points: Math.min(remaining, 10000),
-        day, completionTime: completionTime(at), note: details,
-      }, createdAt);
-    }
+        @seconds, @words, @newWords, @chapters, @points, @day, @createdAt, @chapterStarts)
+    `, { ...event, bookId: book.id, childId, points, day, createdAt,
+      chapterStarts: chapterStarts ? JSON.stringify(chapterStarts) : null });
+    await saveVisitActivity(db, childId, book, { visitId: event.visitId, eventId: event.id, points, streak, at });
     return { ...event, bookId: book.id, points, day, createdAt };
+  }
+
+  function updateTimer(user, bookId, id, { stopping = false, save = true } = {}) {
+    return write(user, async (db, childId) => {
+      const previous = checkEvent(await eventById(db, id), childId, bookId, 'ebook');
+      if (previous) return { event: previous };
+      const target = { id, childId, bookId };
+      const timer = save && await first(db, `
+        SELECT t.page_number AS page, t.visit_id AS visitId, t.started_at AS startedAt, t.last_seen AS lastSeen, p.word_count AS words
+        FROM dbo.reading_timers t JOIN dbo.reading_pages p ON p.book_id = t.book_id AND p.page_number = t.page_number
+        WHERE t.id = @id AND t.child_id = @childId AND t.book_id = @bookId
+      `, target);
+      const now = Date.now();
+      const continuous = timer && now >= Number(timer.lastSeen) && now - Number(timer.lastSeen) <= heartbeatGapMs;
+      const elapsedMs = continuous ? now - Number(timer.startedAt) : 0;
+      if (elapsedMs >= pageSeconds * 1000) {
+        const book = await bookFor(db, childId, bookId);
+        const newPages = await newReadPages(db, bookId, timer.page, timer.page);
+        const completed = await completeChapters(db, bookId, timer.page, timer.page);
+        const event = await record(db, childId, book, {
+          id, visitId: timer.visitId, kind: 'ebook', firstPage: timer.page, lastPage: timer.page, words: timer.words,
+          newWords: newPages * timer.words, chapters: completed.length, seconds: Math.floor(elapsedMs / 1000),
+        }, new Date(now));
+        await query(db, 'DELETE FROM dbo.reading_timers WHERE id = @id', { id });
+        return { event };
+      }
+      if (stopping) {
+        await query(db, 'DELETE FROM dbo.reading_timers WHERE id = @id AND child_id = @childId AND book_id = @bookId', target);
+        return { ok: true };
+      }
+      if (!timer) await bookFor(db, childId, bookId);
+      if (!continuous) throw new RequestError(409, '这一页的计时已中断，请重新计时。');
+      await query(db, 'UPDATE dbo.reading_timers SET last_seen = @now WHERE id = @id', { id, now });
+      return { elapsedMs };
+    });
   }
 
   return {
@@ -140,8 +248,12 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         const day = today();
         const childId = user.id;
         const books = await rows(db, `
-          SELECT ${bookFields} FROM dbo.reading_books b WHERE b.child_id = @childId
+          SELECT ${bookFields} FROM dbo.reading_books b WHERE b.child_id = @childId AND b.deleted_at IS NULL
           ORDER BY b.opened_at DESC, b.created_at DESC, b.id
+        `, { childId });
+        const deletedBooks = await rows(db, `
+          SELECT id, title, author, format, origin FROM dbo.reading_books
+          WHERE child_id = @childId AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, id
         `, { childId });
         const daily = (await rows(db, `
           SELECT day, SUM(CONVERT(bigint, words)) AS words, SUM(CONVERT(bigint, points)) AS points
@@ -153,7 +265,7 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
           FROM dbo.reading_events WHERE child_id = @childId`, { childId });
         const progress = await totals(db, childId);
         return {
-          books, day, daily, wordsToday: current?.words ?? 0, pointsToday: current?.points ?? 0,
+          books, deletedBooks, day, daily, wordsToday: current?.words ?? 0, pointsToday: current?.points ?? 0,
           pointsTotal: Number(all.points), remainder: progress?.remainder ?? 0, streak: readingStreak(progress, day),
         };
       });
@@ -161,15 +273,16 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
     history(user, offset) {
       return transaction(pool, 'Shared', async (db) => {
         const records = await rows(db, `
-          SELECT e.visit_id AS id, e.book_id AS bookId, e.kind, e.day, b.title, MIN(e.first_page) AS firstPage,
+          SELECT e.visit_id AS id, e.book_id AS bookId, COALESCE(MAX(NULLIF(e.kind, 'chapters')), 'chapters') AS kind,
+            MAX(e.day) AS day, b.title, COALESCE(MIN(NULLIF(e.first_page, 0)), 0) AS firstPage,
             MAX(e.last_page) AS lastPage, SUM(IIF(e.first_page > 0, e.last_page - e.first_page + 1, 0)) AS pages,
             SUM(CONVERT(bigint, e.seconds)) AS seconds, SUM(CONVERT(bigint, e.words)) AS words,
             SUM(CONVERT(bigint, e.chapters)) AS chapters, SUM(CONVERT(bigint, e.points)) AS points,
             MAX(e.created_at) AS createdAt
           FROM dbo.reading_events e JOIN dbo.reading_books b ON b.id = e.book_id
           WHERE e.child_id = @childId
-          GROUP BY e.visit_id, e.book_id, e.kind, e.day, b.title
-          ORDER BY e.day DESC, MAX(e.created_at) DESC, e.visit_id DESC, e.book_id DESC
+          GROUP BY e.visit_id, e.book_id, b.title
+          ORDER BY MAX(e.day) DESC, MAX(e.created_at) DESC, e.visit_id DESC, e.book_id DESC
           OFFSET @offset ROWS FETCH NEXT ${historyPageSize + 1} ROWS ONLY
         `, { childId: user.id, offset });
         return {
@@ -181,23 +294,27 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         };
       });
     },
-    visitPages(user, { bookId, visitId, day }) {
+    visitPages(user, { bookId, visitId }) {
       return rows(pool, `
         SELECT first_page AS page, words, seconds, points FROM dbo.reading_events
-        WHERE child_id = @childId AND book_id = @bookId AND visit_id = @visitId AND kind = 'ebook' AND day = @day
+        WHERE child_id = @childId AND book_id = @bookId AND visit_id = @visitId AND kind = 'ebook'
         ORDER BY created_at, first_page
-      `, { childId: user.id, bookId, visitId, day });
+      `, { childId: user.id, bookId, visitId });
     },
     addBook(user, input) {
       const contentKey = input.pages
         ? createHash('sha256').update(input.pages.map(({ text }) => text).join('\n')).digest('hex') : null;
       return write(user, async (db, childId) => {
-        const existingId = await first(db, 'SELECT child_id AS childId FROM dbo.reading_books WHERE id = @id', { id: input.id });
+        const existingId = await first(db, `
+          SELECT id, child_id AS childId, deleted_at AS deletedAt FROM dbo.reading_books WHERE id = @id
+        `, { id: input.id });
         if (existingId && existingId.childId !== childId) throw new RequestError(409, '书籍编号已使用，请重新打开表单。');
         const sameContent = contentKey && await first(db, `
-          SELECT id FROM dbo.reading_books WHERE child_id = @childId AND content_key = @contentKey
+          SELECT id, deleted_at AS deletedAt FROM dbo.reading_books WHERE child_id = @childId AND content_key = @contentKey
         `, { childId, contentKey });
-        if (existingId || sameContent) return { id: sameContent?.id ?? input.id, existing: true };
+        const duplicate = sameContent || existingId;
+        if (duplicate?.deletedAt) throw new RequestError(409, '这本书在「已删除」中，可以在那里恢复。');
+        if (duplicate) return { id: duplicate.id, existing: true };
         const totalPages = input.pages?.length ?? input.totalPages;
         const chapterSource = input.chapters.length ? (input.pages ? 'import' : 'manual') : 'none';
         await query(db, `
@@ -227,6 +344,19 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         ...await bookFor(db, user.id, bookId), chapters: await chaptersFor(db, bookId),
       }));
     },
+    setBookDeleted(user, bookId, deleted) {
+      return write(user, async (db, childId) => {
+        const result = await query(db, `
+          UPDATE dbo.reading_books SET deleted_at = CASE WHEN @deleted = 1 THEN COALESCE(deleted_at, @now) ELSE NULL END
+          WHERE id = @bookId AND child_id = @childId
+        `, { bookId, childId, deleted, now: new Date().toISOString() });
+        if (!result.rowsAffected[0]) throw new RequestError(404, '书架里没有这本书。');
+        if (deleted) {
+          await query(db, 'DELETE FROM dbo.reading_timers WHERE child_id = @childId AND book_id = @bookId', { childId, bookId });
+        }
+        return { ok: true };
+      });
+    },
     page(user, bookId, page) {
       return transaction(pool, 'Shared', async (db) => {
         checkPage(await bookFor(db, user.id, bookId), page);
@@ -240,11 +370,13 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         return result;
       });
     },
-    position(user, bookId, page) {
+    position(user, bookId, page, opening) {
       return write(user, async (db, childId) => {
-        checkPage(await bookFor(db, childId, bookId), page);
-        await savePosition(db, bookId, page, new Date());
-        return { page };
+        const book = await bookFor(db, childId, bookId);
+        const currentPage = opening ? book.lastPage : page;
+        checkPage(book, currentPage);
+        await savePosition(db, bookId, currentPage, new Date());
+        return { page: currentPage };
       });
     },
     text(user, bookId) {
@@ -259,7 +391,7 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         return { ...book, chapters, pages };
       });
     },
-    saveSplit(user, bookId, starts) {
+    saveSplit(user, bookId, starts, visitId) {
       return write(user, async (db, childId) => {
         const book = await bookFor(db, childId, bookId);
         if (book.format === 'paper') throw new RequestError(400, '分章需要电子正文。');
@@ -269,9 +401,15 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
         await query(db, "UPDATE dbo.reading_books SET chapter_source = 'ai' WHERE id = @bookId", { bookId });
         const completed = await completeChapters(db, bookId, 1, book.totalPages);
         const id = randomUUID();
-        const event = completed ? await record(db, childId, book, {
-          id, visitId: id, kind: 'chapters', firstPage: 0, lastPage: 0, words: 0, newWords: 0, chapters: completed, seconds: 0,
-        }, new Date(Date.now())) : null;
+        const at = new Date(Date.now());
+        const event = completed.length ? await record(db, childId, book, {
+          id, visitId: visitId ?? id, kind: 'chapters', firstPage: 0, lastPage: 0, words: 0, newWords: 0, seconds: 0,
+          chapterStarts: completed, chapters: completed.length,
+        }, at) : null;
+        if (!event && visitId) {
+          const streak = readingStreak(await totals(db, childId), today(at));
+          await saveVisitActivity(db, childId, book, { visitId, points: 0, streak });
+        }
         return { chapters: await chaptersFor(db, bookId), points: event?.points ?? 0 };
       });
     },
@@ -287,13 +425,13 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
           throw new RequestError(400, '请检查页码范围，每页须阅读至少 30 秒。');
         }
         const newlyRead = await newReadPages(db, bookId, firstPage, lastPage);
-        const chapters = await completeChapters(db, bookId, firstPage, lastPage);
+        const completed = await completeChapters(db, bookId, firstPage, lastPage);
         const at = new Date(Date.now());
         const savedPage = Math.min(lastPage + 1, book.totalPages);
         await savePosition(db, bookId, savedPage, at);
         const event = await record(db, childId, book, {
           id, visitId: id, kind: 'paper', firstPage, lastPage, seconds, words: pages * book.wordsPerPage,
-          newWords: newlyRead * book.wordsPerPage, chapters,
+          newWords: newlyRead * book.wordsPerPage, chapters: completed.length,
         }, at);
         return { ...event, savedPage };
       });
@@ -326,40 +464,10 @@ export function createReadingStore(pool, { requireActive, insertActivity }) {
       });
     },
     pulse(user, bookId, id) {
-      return write(user, async (db, childId) => {
-        const previous = checkEvent(await eventById(db, id), childId, bookId, 'ebook');
-        if (previous) return { event: previous };
-        const timer = await first(db, `
-          SELECT t.page_number AS page, t.visit_id AS visitId, t.started_at AS startedAt, t.last_seen AS lastSeen, p.word_count AS words
-          FROM dbo.reading_timers t JOIN dbo.reading_pages p ON p.book_id = t.book_id AND p.page_number = t.page_number
-          WHERE t.id = @id AND t.child_id = @childId AND t.book_id = @bookId
-        `, { id, childId, bookId });
-        const now = Date.now();
-        if (!timer || now < Number(timer.lastSeen) || now - Number(timer.lastSeen) > heartbeatGapMs) {
-          throw new RequestError(409, '这一页的计时已中断，请重新计时。');
-        }
-        const elapsedMs = now - Number(timer.startedAt);
-        if (elapsedMs < pageSeconds * 1000) {
-          await query(db, 'UPDATE dbo.reading_timers SET last_seen = @now WHERE id = @id', { id, now });
-          return { elapsedMs };
-        }
-        const book = await bookFor(db, childId, bookId);
-        const newPages = await newReadPages(db, bookId, timer.page, timer.page);
-        const chapters = await completeChapters(db, bookId, timer.page, timer.page);
-        const event = await record(db, childId, book, {
-          id, visitId: timer.visitId, kind: 'ebook', firstPage: timer.page, lastPage: timer.page, words: timer.words,
-          newWords: newPages * timer.words, chapters, seconds: Math.floor(elapsedMs / 1000),
-        }, new Date(now));
-        await query(db, 'DELETE FROM dbo.reading_timers WHERE id = @id', { id });
-        return { event };
-      });
+      return updateTimer(user, bookId, id);
     },
-    stopTimer(user, bookId, id) {
-      return write(user, async (db, childId) => {
-        await query(db, 'DELETE FROM dbo.reading_timers WHERE id = @id AND child_id = @childId AND book_id = @bookId',
-          { id, childId, bookId });
-        return { ok: true };
-      });
+    stopTimer(user, bookId, id, save = false) {
+      return updateTimer(user, bookId, id, { stopping: true, save });
     },
   };
 }

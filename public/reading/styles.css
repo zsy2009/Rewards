@@ -96,6 +96,8 @@ ul, ol, dl, dd, p, h1, h2, h3, figure { margin: 0; }
 .button .icon { width: 17px; height: 17px; }
 .button--primary { color: #fffdf4; background: var(--green); border-color: var(--green); }
 .button--primary:hover:not(:disabled) { background: var(--deep); }
+.button--danger { color: #fffdf4; background: #9b3c30; border-color: #9b3c30; }
+.button--danger:hover:not(:disabled) { background: #7c2e24; }
 .button--soft { color: var(--green); border-color: #dadfd2; background: #f1f2e9; }
 .button--soft:hover:not(:disabled) { border-color: #9eae9e; background: var(--wash); }
 .button--plain { color: var(--muted); background: transparent; padding-inline: 9px; }
@@ -205,23 +207,37 @@ progress::-moz-progress-bar { background: #587c62; border-radius: 8px; }
 .filters button[aria-pressed="true"] { color: var(--green); background: var(--wash); border-color: #dce4d8; font-weight: 730; }
 .book-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
 .book-card {
-  width: 100%;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 13px;
-  padding: 13px;
+  gap: 2px;
+  padding-right: 8px;
   border: 1px solid var(--line);
   border-radius: 13px;
   background: var(--card);
+}
+.book-card-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-self: stretch;
+  align-items: center;
+  gap: 11px;
+  padding: 13px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
   text-align: left;
 }
-.book-card:hover { border-color: #9fac99; background: #fffffa; }
+button.book-card-body:hover { background: #f5f6ee; }
+.book-action { flex: none; min-height: 44px; min-width: 44px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--green); font-size: .8rem; font-weight: 650; }
+.book-action:hover { background: var(--wash); }
+.book-action--delete { color: var(--muted); }
+.book-action--delete:hover { color: #8f362b; background: #f8ebe7; }
 .book-card-copy { display: grid; flex: 1; min-width: 0; gap: 6px; line-height: 1.42; }
 .book-card-copy strong { font: 730 1.05rem/1.35 var(--serif); overflow-wrap: anywhere; }
 .book-byline { color: var(--muted); font-size: .76rem; }
 .book-card progress { margin-top: 3px; }
-.book-arrow { width: 16px; color: #738372; }
 .empty { display: grid; justify-items: center; gap: 9px; padding: 32px 20px; text-align: center; background: #fbf9f2; border: 1px dashed #d9d8c9; border-radius: 15px; }
 .empty strong { font-size: .94rem; }
 .empty p { color: var(--muted); font-size: .83rem; line-height: 1.65; }
@@ -341,6 +357,7 @@ dialog::backdrop { background: #1e2e2787; }
 .form-stack label.checkbox input { accent-color: var(--green); margin-top: 3px; flex: none; min-height: auto; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .form-stack .button { justify-self: start; }
+.form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 input:not([type="checkbox"]), select, textarea { display: block; width: 100%; min-width: 0; min-height: 43px; padding: 8px 10px; border: 1px solid #dcdccc; background: #fcfbf7; border-radius: 8px; font-size: .91rem; }
 input[type=file] { font-size: .81rem; }
 input[type=file]::file-selector-button { margin-right: 9px; padding: 6px 9px; font: inherit; color: var(--green); border: 0; border-radius: 5px; background: var(--wash); cursor: pointer; }

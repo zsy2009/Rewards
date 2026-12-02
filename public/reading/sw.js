@@ -1,4 +1,4 @@
-const key = 'family-rewards-reading-shell-2';
+const key = 'family-rewards-reading-shell-5';
 const prefix = 'family-rewards-reading-shell-';
 const paths = [
   '/reading/', '/reading/app.js', '/reading/views.js', '/reading/styles.css',

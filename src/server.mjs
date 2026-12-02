@@ -5,9 +5,12 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import packageInfo from '../package.json' with { type: 'json' };
+import { createAdminEntry } from './admin-entry.mjs';
 import { actions, categories, openStore, RequestError, today } from './store.mjs';
 import { languages, normalizeWord, openDictionary } from './dictionary.mjs';
 import { createReadingApi } from './reading-api.mjs';
+import { createAppUpdates } from './app-updates.mjs';
 
 const loopback = '127.0.0.1';
 const maxImageBytes = 5 * 1024 * 1024;
@@ -206,7 +209,7 @@ function vocabularyCard(body) {
   return { id: requestId(body.id), cardId: body.cardId ? requestId(body.cardId) : null, terms, primaryLanguage };
 }
 
-function activityValues(body, minPoints = 1) {
+function activityValues(body, minPoints = 1, maxPoints = 10_000) {
   if (typeof body.category !== 'string' || !Object.hasOwn(categories, body.category)) throw new RequestError(400, '请选择任务类别。');
   const day = typeof body.day === 'string' ? body.day : '';
   const date = new Date(`${day}T00:00:00Z`);
@@ -222,12 +225,16 @@ function activityValues(body, minPoints = 1) {
     category: body.category,
     otherLabel: body.category === 'other' ? text(body.otherLabel, '自定义类别', 40, false) : '',
     title: text(body.title, '任务名称', 80), day, completionTime,
-    points: integer(body.points, '积分', minPoints, 10000),
+    points: integer(body.points, '积分', minPoints, maxPoints),
     note: text(body.note, '备注', 300, false),
   };
 }
 
-export async function createRewardsServer({ database, publicOrigin, lanAddress } = {}) {
+export async function createRewardsServer({
+  database, publicOrigin, lanAddress,
+  appUpdatesDirectory = fileURLToPath(new URL('../data/app-updates/', import.meta.url)),
+  adminEntryFile = new URL('../data/admin-entry.json', import.meta.url),
+} = {}) {
   const external = parsePublicOrigin(publicOrigin);
   const lan = parseLanAddress(lanAddress);
   if (external && lan) throw new Error('REWARDS_PUBLIC_ORIGIN 和 REWARDS_LAN_IP 只能设置其中一项。');
@@ -240,9 +247,13 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
   }
   const dictionary = openDictionary();
   const reading = createReadingApi(store.reading, { jsonBody, encodedLimit, uploadBytes, text, integer, requestId, reply });
+  const appUpdates = createAppUpdates(appUpdatesDirectory, reply);
+  const adminEntry = createAdminEntry(adminEntryFile);
 
   const cookieName = external ? '__Host-rewards_session' : 'rewards_session';
-  const attempts = new Map();
+  const entryCookie = external ? '__Host-rewards_admin_entry' : 'rewards_admin_entry';
+  const loginAttempts = new Map();
+  const entryAttempts = new Map();
   let activeHashes = 0;
 
   async function derive(password, salt) {
@@ -268,18 +279,19 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
     return timingSafeEqual(actual, expected) && Boolean(encoded);
   }
 
-  function throttle(request) {
+  function throttle(request, attempts = loginAttempts, limit = 20) {
     const forwarded = request.headers['x-forwarded-for'];
     const address = external && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : request.socket.remoteAddress;
     const now = Date.now();
     const previous = attempts.get(address);
     if (previous?.until > now) {
-      if (previous.count >= 20) throw new RequestError(429, '尝试次数过多，请稍后再试。');
+      if (previous.count >= limit) throw new RequestError(429, '尝试次数过多，请稍后再试。');
       previous.count += 1;
-      return;
+      return address;
     }
     if (attempts.size >= 2048) attempts.delete(attempts.keys().next().value);
     attempts.set(address, { count: 1, until: now + 15 * 60 * 1000 });
+    return address;
   }
 
   function sessionToken(request, name) {
@@ -299,10 +311,18 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
     return {};
   }
 
-  function setSession(response, profile, session) {
+  function setCookie(response, name, session) {
     const { token, maxAge } = session ?? { token: '', maxAge: 0 };
     const secure = external ? '; Secure' : '';
-    response.setHeader('Set-Cookie', `${cookieName}_${profile}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+    response.appendHeader('Set-Cookie', `${name}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+  }
+
+  function setSession(response, profile, session) {
+    setCookie(response, `${cookieName}_${profile}`, session);
+  }
+
+  function entryRequired(response) {
+    return reply(response, 403, { error: '请先验证管理入口密码。', code: 'admin_entry_required' });
   }
 
   async function route(request, response) {
@@ -316,6 +336,12 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
     const method = request.method;
 
     if (method === 'GET' && pathname === '/healthz') return reply(response, 200, { ok: true });
+    if (await appUpdates(method, pathname, response)) return;
+    const entryToken = sessionToken(request, entryCookie);
+    if (method === 'GET' && ['/admin', '/admin/'].includes(pathname) && !await adminEntry.allows(entryToken)) {
+      response.writeHead(303, { Location: '/' });
+      return response.end();
+    }
     if (method === 'GET' && ['/parent', '/admin', '/reading'].includes(pathname)) {
       response.writeHead(308, { Location: `${pathname}/` });
       return response.end();
@@ -335,15 +361,37 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
 
     const [, profile = 'child', routeName] = scoped;
     const apiPath = `/api/${routeName}`;
+    if (profile === 'admin' && !await adminEntry.allows(entryToken)) return entryRequired(response);
+    if (profile === 'child' && pathname === '/api/about' && method === 'GET') {
+      return reply(response, 200, { version: packageInfo.version });
+    }
+    if (profile === 'child' && pathname === '/api/admin-entry' && method === 'POST') {
+      const address = throttle(request, entryAttempts, 10);
+      const { password } = await jsonBody(request, 4096);
+      const permit = await adminEntry.unlock(password);
+      entryAttempts.delete(address);
+      const { token } = await profileSession(request, 'admin');
+      if (token) await store.endSession(token);
+      adminEntry.lock(entryToken);
+      setCookie(response, entryCookie, permit);
+      setSession(response, 'admin', null);
+      return reply(response, 200, { ok: true });
+    }
+
     const { token, user } = await profileSession(request, profile);
     const endpoint = `${method} ${apiPath}`;
 
     switch (endpoint) {
-      case 'GET /api/session':
+      case 'GET /api/session': {
+        const needsSetup = localSetup && !await store.initialized();
+        const needsAdminUpgrade = profile === 'admin' && !user && !needsSetup
+          && Boolean((await profileSession(request, 'child')).user?.legacy_admin);
         return reply(response, 200, {
           user: user ? store.publicUser(user) : null,
-          needsSetup: localSetup && !await store.initialized(),
+          needsSetup,
+          ...(needsAdminUpgrade ? { needsAdminUpgrade } : {}),
         });
+      }
       case 'POST /api/setup': {
         if (!localSetup || profile !== 'admin' || await store.initialized()) throw new RequestError(409, '请从本机管理后台进行首次初始化。');
         throttle(request);
@@ -380,9 +428,25 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
         setSession(response, profile, result.session);
         return reply(response, 201, { user: result.user });
       }
+      case 'POST /api/family/create-admin': {
+        const legacy = profile === 'admin' ? (await profileSession(request, 'child')).user : user;
+        if (!legacy?.legacy_admin || profile === 'parent') {
+          throw new RequestError(403, '只有原子女管理员可以创建独立管理员。');
+        }
+        if (profile === 'child' && !await adminEntry.allows(entryToken)) return entryRequired(response);
+        throttle(request);
+        const body = await jsonBody(request);
+        const session = await store.createAdmin(legacy.id, { ...account(body), passwordHash: await passwordHash(newPassword(body.password)) });
+        setSession(response, 'admin', session);
+        return reply(response, 201, { ok: true });
+      }
       case 'POST /api/logout':
         if (token) await store.endSession(token);
         setSession(response, profile, null);
+        if (profile === 'admin') {
+          adminEntry.lock(entryToken);
+          setCookie(response, entryCookie, null);
+        }
         return reply(response, 200, { ok: true });
     }
 
@@ -450,14 +514,6 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
           reviewPoints: integer(body.reviewPoints, '每词复习积分', 0, 100),
         });
         return reply(response, 200, { ok: true });
-      }
-      case 'POST /api/family/create-admin': {
-        if (!user.legacy_admin) throw new RequestError(403, '只有原子女管理员可以创建独立管理员。');
-        throttle(request);
-        const body = await jsonBody(request);
-        const session = await store.createAdmin(user.id, { ...account(body), passwordHash: await passwordHash(newPassword(body.password)) });
-        setSession(response, 'admin', session);
-        return reply(response, 201, { ok: true });
       }
       case 'POST /api/family/rate': {
         requireRole(user, 'admin');
@@ -532,9 +588,11 @@ export async function createRewardsServer({ database, publicOrigin, lanAddress }
           await store.records.adjustPoints(user, command, delta);
           break;
         }
-        case 'tasks':
-          await store.records.editTask(user, command, activityValues(body, 0), integer(body.expectedPoints, '原任务积分', 0, 10000));
+        case 'tasks': {
+          const expectedPoints = integer(body.expectedPoints, '原任务积分', 0, 2_147_483_647);
+          await store.records.editTask(user, command, activityValues(body, 0, Math.max(10_000, expectedPoints)), expectedPoints);
           break;
+        }
         case 'vocabulary':
           await store.records.editVocabulary(user, command, {
             ...vocabularyCard({ ...body, cardId: command.targetId }),
@@ -639,7 +697,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       if (publicOrigin) console.log(`HTTPS 入口 ${publicOrigin} · 反代后端 ${loopback}:${port}`);
       else console.log(`${lanAddress ? '内网' : '本机'}入口 http://${listenAddress}:${port}`);
     });
-    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => server.close());
+    const stop = () => server.close();
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stop);
+    if (process.env.REWARDS_TRAY_LAUNCHER === '1') {
+      process.stdin.once('end', stop);
+      process.stdin.resume();
+      server.once('close', () => process.stdin.destroy());
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

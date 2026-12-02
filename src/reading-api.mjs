@@ -6,7 +6,7 @@ import { importEbook, maxBookBytes } from './reading-import.mjs';
 import { chaptersFromStarts, pageSeconds } from './reading-rules.mjs';
 
 const sample = new URL('reading-sample.txt', import.meta.url);
-const providers = new Set(['gutenberg', 'wikisource']);
+const providers = new Set(['local', 'gutenberg', 'wikisource']);
 const aiModes = new Set(['outline', 'plot', 'question']);
 const maxPages = 25_000;
 
@@ -45,7 +45,7 @@ export function createReadingApi(store, { jsonBody, encodedLimit, uploadBytes, t
         const provider = params.get('source') || 'all';
         if (provider !== 'all' && !providers.has(provider)) throw new RequestError(400, '请选择有效书源。');
         const page = integer(Number(params.get('page') ?? '1'), '结果页', 1, 1000);
-        return reply(response, 200, await searchBooks(text(params.get('q'), '书名或作者', 100), provider, page));
+        return reply(response, 200, await searchBooks(text(params.get('q'), '书名或作者', 100, provider !== 'local'), provider, page));
       }
       case 'POST /api/reading/import': {
         const body = await jsonBody(request, encodedLimit(maxBookBytes) + 16 * 1024);
@@ -68,19 +68,17 @@ export function createReadingApi(store, { jsonBody, encodedLimit, uploadBytes, t
         const body = await jsonBody(request);
         if (!providers.has(body.provider)) throw new RequestError(400, '请选择有效书源。');
         const id = requestId(body.id);
-        const book = await importCatalogBook(body.provider, integer(body.sourceId, '书源编号', 1, 1_000_000_000), {
-          title: text(body.title, '书名', 160, false), author: text(body.author, '作者', 120, false),
-        });
+        const sourceId = body.provider === 'local' ? text(body.sourceId, '书源编号', 24)
+          : integer(body.sourceId, '书源编号', 1, 1_000_000_000);
+        const book = await importCatalogBook(body.provider, sourceId);
         return reply(response, 201, await store.addBook(user, { id, ...book }));
       }
     }
 
     const visit = apiPath.match(/^\/api\/reading\/history\/([a-f0-9-]+)$/);
     if (request.method === 'GET' && visit) {
-      const day = params.get('day') ?? '';
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new RequestError(400, '请选择阅读记录日期。');
       return reply(response, 200, { pages: await store.visitPages(user, {
-        visitId: requestId(visit[1]), bookId: requestId(params.get('book')), day,
+        visitId: requestId(visit[1]), bookId: requestId(params.get('book')),
       }) });
     }
 
@@ -96,8 +94,11 @@ export function createReadingApi(store, { jsonBody, encodedLimit, uploadBytes, t
     if (request.method === 'POST') {
       const body = await jsonBody(request);
       switch (path) {
+        case 'delete':
+        case 'restore':
+          return reply(response, 200, await store.setBookDeleted(user, bookId, path === 'delete'));
         case 'position':
-          return reply(response, 200, await store.position(user, bookId, integer(body.page, '页码', 1, maxPages)));
+          return reply(response, 200, await store.position(user, bookId, integer(body.page, '页码', 1, maxPages), body.opening === true));
         case 'timer/start':
           return reply(response, 200, await store.startTimer(user, bookId, {
             id: requestId(body.id), visitId: requestId(body.visitId), page: integer(body.page, '页码', 1, maxPages),
@@ -105,7 +106,7 @@ export function createReadingApi(store, { jsonBody, encodedLimit, uploadBytes, t
         case 'timer/pulse':
           return reply(response, 200, await store.pulse(user, bookId, requestId(body.id)));
         case 'timer/stop':
-          return reply(response, 200, await store.stopTimer(user, bookId, requestId(body.id)));
+          return reply(response, 200, await store.stopTimer(user, bookId, requestId(body.id), body.save === true));
         case 'paper-log': {
           if (body.confirmed !== true) throw new RequestError(400, '请确认这次记录的每一页都阅读了至少 30 秒。');
           const result = await store.paper(user, bookId, {
@@ -115,11 +116,12 @@ export function createReadingApi(store, { jsonBody, encodedLimit, uploadBytes, t
           return reply(response, 201, result);
         }
         case 'split': {
+          const visitId = body.visitId == null ? undefined : requestId(body.visitId);
           const book = await store.book(user, bookId);
           if (book.format === 'paper') throw new RequestError(400, '分章需要电子正文。');
           if (book.chapterSource !== 'none') return reply(response, 200, { chapters: book.chapters, points: 0 });
           const { starts, engine } = await ai.split(await store.text(user, bookId));
-          return reply(response, 200, { ...await store.saveSplit(user, bookId, starts), engine });
+          return reply(response, 200, { ...await store.saveSplit(user, bookId, starts, visitId), engine });
         }
         case 'assistant': {
           if (!aiModes.has(body.mode)) throw new RequestError(400, '请选择助读方式。');

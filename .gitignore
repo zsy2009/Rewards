@@ -7,3 +7,7 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 *.log
+/deploy/windows/bin/
+/deploy/windows/obj/
+/android/build/
+/.codex-attachments/

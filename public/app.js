@@ -8,8 +8,10 @@ const dialogContent = document.querySelector('#dialog-content');
 const toast = document.querySelector('#toast');
 const profile = location.pathname === '/admin/' ? 'admin' : location.pathname === '/parent/' ? 'parent' : 'child';
 const apiPrefix = profile === 'child' ? '' : `/${profile}`;
-const entryPaths = { child: '/', parent: '/parent/', admin: '/admin/' };
+const entryPaths = { child: '/', parent: '/parent/' };
 const roleNames = { child: '子女', parent: '家长', admin: '管理员' };
+const androidApp = navigator.userAgent.includes('FamilyRewardsAndroid/');
+const androidVersion = navigator.userAgent.match(/FamilyRewardsAndroid\/([0-9][\w.+-]{0,63}) FamilyRewardsBuild\/([1-9][0-9]{0,9})(?=\s|$)/u);
 
 const state = {
   user: null, data: null, family: null, view: 'overview', category: '', status: '', limit: 30, childId: null,
@@ -20,6 +22,7 @@ let uploadPreview;
 let toastTimer;
 let refreshVersion = 0;
 let refreshing = false;
+let versionTaps = 0;
 
 const icons = {
   overview: '<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>',
@@ -43,6 +46,8 @@ const icons = {
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/>',
   upload: '<path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m3 17 5-4 4 3 4-5 5 6"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
 };
 
 const categoryNames = { study: '学习', exercise: '锻炼', practice: '实践', other: '其他' };
@@ -73,8 +78,8 @@ const fragment = () => new URLSearchParams(location.hash.slice(1));
 const isChild = () => state.user.role === 'child';
 const isAdmin = () => state.user.role === 'admin';
 
-async function api(path, body) {
-  const response = await fetch(`${apiPrefix}${path}`, body === undefined ? {} : {
+async function api(path, body, prefix = apiPrefix) {
+  const response = await fetch(`${prefix}${path}`, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...(state.user ? { 'X-Rewards-User': state.user.id } : {}) },
     body: JSON.stringify(body),
   });
@@ -82,6 +87,7 @@ async function api(path, body) {
     throw Object.assign(new Error('暂时无法连接积分服务，请稍后重试。'), { status: response.status });
   }
   const result = await response.json();
+  if (result.code === 'admin_entry_required' && profile === 'admin') location.replace('/');
   if (!response.ok) throw Object.assign(new Error(result.error ?? '操作失败，请重试。'), { status: response.status });
   return result;
 }
@@ -116,13 +122,24 @@ function accountFields(creating) {
     ${field('密码', `<input name="password" type="password" autocomplete="${creating ? 'new-password' : 'current-password'}" maxlength="128" ${creating ? 'minlength="12"' : ''} required placeholder="${creating ? '至少 12 个字符' : '请输入密码'}">`)}`;
 }
 
+function entryLinks() {
+  return Object.entries(entryPaths).map(([role, path]) =>
+    `<a href="${path}" ${role === profile ? 'aria-current="page"' : ''}>${roleNames[role]}端</a>`).join('');
+}
+
+function appLinks() {
+  return androidApp ? '<a href="rewards-app://open-link">打开邀请或兑换链接</a><a href="rewards-app://settings">连接设置</a>' : '';
+}
+
 function authScreen(problem) {
   const invite = profile !== 'admin' && fragment().get('invite');
-  const mode = state.needsSetup ? 'setup' : invite ? 'join' : 'login';
-  const titles = { setup: '创建管理员账号', join: `创建${roleNames[profile]}账号`, login: `${roleNames[profile]}登录` };
+  const mode = profile === 'admin' && state.needsSetup ? 'setup'
+    : state.needsAdminUpgrade ? 'create-admin' : invite ? 'join' : 'login';
+  const titles = { setup: '创建管理员账号', 'create-admin': '创建独立管理员', join: `创建${roleNames[profile]}账号`, login: `${roleNames[profile]}登录` };
   const loginDescription = { child: '记录任务积分和申请兑换。', parent: '查看待审批的兑换申请和转账进度。', admin: '管理家庭账号、积分和各项记录。' };
   const descriptions = {
     setup: '首次使用，先创建独立管理员。登录后台后可邀请子女和家长。',
+    'create-admin': '为从旧版迁移的家庭创建管理员账号。原账号继续用于记分和兑换。',
     join: '使用邀请创建账号，设置自己的登录名和密码。',
     login: loginDescription[profile],
   };
@@ -138,15 +155,30 @@ function authScreen(problem) {
           <button type="submit" class="button primary">${mode === 'login' ? '登录' : '创建账号'}${icon('arrow')}</button>
         </form>
         ${mode === 'join' ? button('返回登录', 'cancel-join', { kind: 'quiet' }) : ''}
-        ${mode === 'login' && profile === 'child' ? `<nav class="entry-links" aria-label="家长端"><a href="${entryPaths.parent}">家长入口</a></nav>` : ''}
+        ${mode === 'login' ? `<nav class="entry-links mobile-entries${androidApp ? ' app-entries' : ''}" aria-label="切换登录入口">${entryLinks()}</nav>` : ''}
+        ${mode === 'login' && profile === 'child' && !androidApp ? `<nav class="entry-links desktop-entries" aria-label="家长端"><a href="${entryPaths.parent}">家长入口</a></nav>` : ''}
+        ${profile === 'admin' ? '<a class="auth-return" href="/">返回家庭积分</a>' : button('关于软件', 'about', { kind: 'quiet', symbol: 'info' })}
+        ${androidApp ? `<nav class="entry-links connection-links" aria-label="应用连接">${appLinks()}</nav>` : ''}
       </div>
     </section>
     <div class="auth-art" aria-hidden="true"><div class="token-art"><i></i><i></i><i></i><b>✦</b></div></div>
   </main>`;
 }
 
-function navEntry(view, symbol, count = 0) {
-  return `<button type="button" class="nav-item" data-action="navigate" data-id="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${viewNames[view]}</span>${count ? `<span class="nav-count">${count}</span>` : ''}</button>`;
+function navEntry(view, symbol, count = 0, label = viewNames[view]) {
+  return `<button type="button" class="nav-item" data-action="navigate" data-id="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span>${count ? `<span class="nav-count">${count}</span>` : ''}</button>`;
+}
+
+function mobileNavigation(redemptionCount) {
+  const more = ['vocabulary', 'account'].includes(state.view);
+  return `<nav class="mobile-nav" aria-label="主要导航">
+    ${isAdmin() ? navEntry('manage', 'settings') + navEntry('records', 'list') : `
+      ${navEntry('overview', 'overview', 0, '总览')}
+      ${navEntry('activities', 'list', 0, '任务')}
+      ${isChild() ? `<button type="button" class="nav-item mobile-add" data-action="new-activity">${icon('plus')}<span>记一笔</span></button>` : ''}
+      ${navEntry('redemptions', 'exchange', redemptionCount, '兑换')}`}
+    <button type="button" class="nav-item" data-action="mobile-menu" aria-haspopup="dialog" ${more ? 'aria-current="page"' : ''}>${icon('more')}<span>更多</span></button>
+  </nav>`;
 }
 
 function shell() {
@@ -154,6 +186,7 @@ function shell() {
   const redemptions = data?.redemptions ?? [];
   const parentActions = redemptions.filter(({ status }) => status === 'pending' || status === 'approved').length;
   const childActions = redemptions.filter(({ status }) => status === 'transferred').length;
+  const redemptionCount = isChild() ? childActions : parentActions;
   const showActions = isChild() && ['overview', 'activities', 'redemptions'].includes(view);
   const date = data ? fullDay.format(dateForDay(data.today)) : '';
   const childPicker = user.role === 'parent' && data.children.length > 1
@@ -168,9 +201,10 @@ function shell() {
   app.innerHTML = `<div class="workspace">
     <aside class="sidebar">
       ${brand()}
+      <span class="mobile-role">${roleNames[user.role]} · ${html(user.name)}</span>
       <nav class="main-nav" aria-label="主要导航">
-        ${isAdmin() ? '' : `${navEntry('overview', 'overview')}${navEntry('activities', 'list')}${isChild() ? navEntry('vocabulary', 'study') + '<a class="nav-item reading-link" href="/reading/">' + icon('study') + '<span>阅读书房</span></a>' : ''}${navEntry('redemptions', 'exchange', isChild() ? childActions : parentActions)}`}
-        ${isAdmin() || user.canCreateAdmin ? navEntry('manage', 'settings') : ''}
+        ${isAdmin() ? '' : `${navEntry('overview', 'overview')}${navEntry('activities', 'list')}${isChild() ? navEntry('vocabulary', 'study') + '<a class="nav-item reading-link" href="/reading/">' + icon('study') + '<span>阅读书房</span></a>' : ''}${navEntry('redemptions', 'exchange', redemptionCount)}`}
+        ${isAdmin() ? navEntry('manage', 'settings') : aboutLink()}
         ${isAdmin() ? navEntry('records', 'list') : ''}
       </nav>
       <div class="sidebar-foot">
@@ -187,6 +221,7 @@ function shell() {
       </header>
       ${screens[view]()}
     </main>
+    ${mobileNavigation(redemptionCount)}
   </div>`;
 }
 
@@ -304,9 +339,6 @@ function familyPanel(role, accounts) {
 }
 
 function managementScreen() {
-  if (!isAdmin()) {
-    return `<section class="panel settings-panel"><h2>创建独立管理员</h2><p class="muted">设置一个专门管理家庭账号和兑换比例的账号。现在这个账号继续用于记分和兑换。</p>${button('创建管理员', 'create-admin', { symbol: 'plus' })}</section>`;
-  }
   const { children, parents, vocabularyRules } = state.family;
   return `<div class="settings-grid">
     <section class="panel settings-panel"><h2>兑换比例</h2><p class="muted">已有申请按提交时的比例结算。</p>
@@ -337,6 +369,7 @@ function accountScreen() {
       </form>
     </section>
     ${isAdmin() ? `<section class="panel settings-panel"><h2>管理员昵称</h2><p class="muted">${html(state.user.name)}</p>${button('改昵称', 'rename-user', { kind: 'secondary', id: state.user.id })}</section>` : ''}
+    ${androidApp ? `<section class="panel settings-panel app-account"><h2>应用设置</h2><nav class="entry-links" aria-label="切换登录入口">${entryLinks()}</nav><nav class="entry-links connection-links" aria-label="应用连接">${appLinks()}</nav></section>` : ''}
   </div>`;
 }
 
@@ -356,6 +389,26 @@ function openDialog(title, body) {
   dialogContent.innerHTML = `<div class="dialog-top"><h2 id="dialog-title" tabindex="-1">${title}</h2><button type="button" class="icon-button" data-action="close" aria-label="关闭">${icon('close')}</button></div>${body}`;
   if (!dialog.open) dialog.showModal();
   dialogContent.querySelector('#dialog-title').focus();
+}
+
+function aboutLink() {
+  return `<button class="nav-item" type="button" data-action="about">${icon('info')}<span>关于软件</span></button>`;
+}
+
+function showAbout() {
+  versionTaps = 0;
+  const version = androidVersion?.[1];
+  openDialog('关于软件', `<div class="about-app">${brand()}<p class="muted">记录家庭任务、阅读和积分兑换。</p></div>
+    <dl class="about-details">
+      <div><dt>${version ? '安卓版本号' : '网页版本号'}</dt>
+        <dd><button type="button" class="button quiet" data-action="about-version" aria-label="版本号">${html(version ?? '正在读取…')}</button></dd></div>
+      ${version ? `<div><dt>版本编号</dt><dd>${androidVersion[2]}</dd></div>` : ''}
+    </dl>`);
+  if (!version) {
+    const control = dialogContent.querySelector('[data-action="about-version"]');
+    void api('/api/about', undefined, '').then(({ version }) => { control.textContent = version; })
+      .catch(() => { control.textContent = '暂时无法读取'; });
+  }
 }
 
 function submitFooter(label, kind = 'primary') {
@@ -431,9 +484,13 @@ function detail(id) {
   const steps = statuses.map((status, index) => {
     const event = item.events.find((entry) => entry.status === status && (status === 'pending' || entry.revision === item.revision));
     const label = status === 'approved' && !event ? '家长审批' : eventNames[status];
+    const screenshot = event?.evidenceId && `${apiPrefix}/api/evidence/${event.evidenceId}`;
+    const proof = !screenshot ? '' : androidApp
+      ? `<details class="evidence-preview"><summary>查看截图</summary><img src="${screenshot}" alt="${label}的截图" loading="lazy"></details>`
+      : `<a class="proof-link" href="${screenshot}" target="_blank" rel="noopener">${icon('image')}查看截图</a>`;
     return `<li class="${event ? `done ${status}` : ''}"><span class="step-dot">${event && status !== 'rejected' ? icon('check') : index + 1}</span><div>
       <strong>${label}</strong>
-      ${event ? `<small>${html(event.actor)} · ${fullTime.format(new Date(event.createdAt))}</small>${event.note ? `<p>${html(event.note)}</p>` : ''}${event.evidenceId ? `<a class="proof-link" href="${apiPrefix}/api/evidence/${event.evidenceId}" target="_blank" rel="noopener">${icon('image')}查看截图</a>` : ''}` : ''}
+      ${event ? `<small>${html(event.actor)} · ${fullTime.format(new Date(event.createdAt))}</small>${event.note ? `<p>${html(event.note)}</p>` : ''}${proof}` : ''}
     </div></li>`;
   }).join('');
 
@@ -555,17 +612,14 @@ async function load() {
     return;
   }
   try {
-    const { user, needsSetup } = await api('/api/session');
-    if (needsSetup && profile !== 'admin') {
-      location.replace(entryPaths.admin);
-      return;
-    }
+    const { user, needsSetup, needsAdminUpgrade } = await api('/api/session');
     state.user = user;
     state.needsSetup = needsSetup;
+    state.needsAdminUpgrade = needsAdminUpgrade;
     if (user && (profile === 'admin' || !fragment().has('invite'))) await enter(user);
     else authScreen();
   } catch {
-    app.innerHTML = `<main class="loading"><p>未能连接到家庭积分。</p>${button('重试', 'retry')}</main>`;
+    app.innerHTML = `<main class="loading"><p>未能连接到家庭积分。</p>${button('重试', 'retry')}${androidApp ? '<a href="rewards-app://settings">连接设置</a>' : ''}</main>`;
   }
 }
 
@@ -581,9 +635,20 @@ async function copy(value, title) {
 
 const clickActions = {
   retry: load,
+  about: showAbout,
+  'about-version'() {
+    versionTaps += 1;
+    if (versionTaps !== 5) return;
+    openDialog('验证管理入口', `<form data-form="admin-entry">
+      ${field('管理入口密码', '<input type="password" name="password" autocomplete="off" maxlength="128" required placeholder="请输入管理入口密码">')}
+      ${submitFooter('验证并继续')}
+    </form>`);
+    dialogContent.querySelector('input').focus();
+  },
   async navigate(view) {
-    if (!Object.hasOwn(viewNames, view) || (view === 'manage' && !isAdmin() && !state.user.canCreateAdmin)
-        || (view === 'vocabulary' && !isChild()) || (view === 'records' && !isAdmin())) return;
+    if (!Object.hasOwn(viewNames, view) || (['manage', 'records'].includes(view) && !isAdmin())
+        || (view === 'vocabulary' && !isChild())) return;
+    if (dialog.open) dialog.close();
     state.view = view;
     state.limit = 30;
     if ((isAdmin() && ['manage', 'records'].includes(view)) || view === 'vocabulary') await refresh();
@@ -594,6 +659,16 @@ const clickActions = {
   },
   more() { state.limit += 30; shell(); },
   close() { dialog.close(); },
+  'mobile-menu'() {
+    openDialog('更多', `<div class="mobile-menu">
+      ${isChild() ? `${navEntry('vocabulary', 'study')}<a class="nav-item reading-link" href="/reading/">${icon('study')}<span>阅读书房</span></a>` : ''}
+      ${navEntry('account', 'user')}
+      ${aboutLink()}
+      <nav class="entry-links" aria-label="切换登录入口">${entryLinks()}</nav>
+      ${androidApp ? `<nav class="entry-links connection-links" aria-label="应用连接">${appLinks()}</nav>` : ''}
+      <button type="button" class="nav-item" data-action="logout">${icon('logout')}<span>退出登录</span></button>
+    </div>`);
+  },
   'new-activity': activityForm,
   'record-tab'(tab) {
     state.recordTab = tab;
@@ -662,9 +737,6 @@ const clickActions = {
   },
   'copy-invite'() { return copy(dialogContent.querySelector('#invite-link').value, '账号邀请链接'); },
   async revoke(id) { await api('/api/family/revoke', { id }); await refresh(); notify('已撤销邀请。'); },
-  'create-admin'() {
-    openDialog('创建独立管理员', `<form data-form="create-admin">${accountFields(true)}${submitFooter('创建管理员')}</form>`);
-  },
   'create-user'(role) {
     openDialog(`新建${roleNames[role]}账号`, `<form data-form="create-user" data-role="${role}">${accountFields(true)}${submitFooter('创建账号')}</form>`);
   },
@@ -686,6 +758,11 @@ const clickActions = {
   },
   async logout() {
     await api('/api/logout', {});
+    if (profile === 'admin') {
+      location.replace('/');
+      return;
+    }
+    if (dialog.open) dialog.close();
     state.user = null;
     state.data = null;
     state.family = null;
@@ -728,6 +805,13 @@ async function saveRecordEdit(form, kind, values, message) {
 }
 
 const submitActions = {
+  async 'admin-entry'(form, { password }) {
+    await api('/api/admin-entry', { password }, '');
+    if (!dialog.open || !form.isConnected) return;
+    form.reset();
+    dialog.close();
+    location.assign('/admin/');
+  },
   'record-points'(form, values) {
     return saveRecordEdit(form, 'points', { delta: Number(values.points) * (values.direction === 'subtract' ? -1 : 1), reason: values.reason }, '积分已调整。');
   },
@@ -817,10 +901,7 @@ const submitActions = {
   },
   async 'create-admin'(form, values) {
     await api('/api/family/create-admin', values);
-    state.user.canCreateAdmin = false;
-    state.view = 'overview';
-    shell();
-    openDialog('管理员已创建', `<p class="muted">以后在独立后台管理账号和兑换比例。当前账号继续用于记分和兑换。</p><div class="dialog-actions"><a class="button primary" href="${entryPaths.admin}" target="_blank" rel="noopener">打开管理后台</a></div>`);
+    await load();
   },
   async 'create-user'(form, values) {
     await api('/api/family/users', { ...values, role: form.dataset.role });
@@ -967,11 +1048,22 @@ document.addEventListener('input', (event) => {
 });
 
 dialog.addEventListener('close', () => {
+  dialogContent.querySelector('[data-form="admin-entry"]')?.reset();
   releasePreview();
   document.body.append(toast);
 });
 dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
 window.addEventListener('hashchange', load);
+window.addEventListener('pageshow', (event) => { if (event.persisted && profile === 'admin') void load(); });
+if (androidApp) {
+  document.addEventListener('rewards-app-back', (event) => {
+    if (!state.user || !state.data) return;
+    const home = isAdmin() ? 'manage' : 'overview';
+    if (state.view === home) return;
+    event.preventDefault();
+    void clickActions.navigate(home).catch(() => notify('暂时无法返回，请重试。'));
+  });
+}
 
 async function poll() {
   if (!state.user || !state.data || document.hidden || dialog.open || ['manage', 'account', 'vocabulary'].includes(state.view)

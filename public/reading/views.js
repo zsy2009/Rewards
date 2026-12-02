@@ -27,7 +27,7 @@ const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shangha
 const weekDays = '日一二三四五六';
 const sample = { title: '潮汐来信', author: '原创试读', format: 'txt', origin: 'sample' };
 const nav = [['library', '我的书架', 'shelf'], ['search', '网络搜书', 'search'], ['history', '阅读记录', 'history']];
-export const sourceLabels = { gutenberg: '古腾堡计划', wikisource: '维基文库', all: '全部书源' };
+export const sourceLabels = { all: '全部书源', local: '本机书库', gutenberg: '古腾堡计划', wikisource: '维基文库' };
 export const aiLabels = { outline: '故事框架', plot: '主要剧情', question: '原文问答' };
 
 export const number = (value) => countFormatter.format(value);
@@ -64,7 +64,7 @@ function header(title, subtitle, actions = '') {
   return `<header class="desk-header"><div>${subtitle ? `<p class="overline">${html(subtitle)}</p>` : ''}<h1>${html(title)}</h1></div>${actions ? `<div class="header-actions">${actions}</div>` : ''}</header>`;
 }
 
-export function shell(name, view, content) {
+export function shell(name, view, content, showInstall) {
   return `<div class="workspace">
     <aside class="sidebar">
       ${brand()}
@@ -72,7 +72,7 @@ export function shell(name, view, content) {
         ${nav.map(([id, label, symbol]) => `<a class="nav-item" href="${id === 'library' ? '#library' : '#' + id}" ${id === view ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></a>`).join('')}
       </nav>
       <div class="sidebar-footer">
-        <button type="button" class="nav-item install-app" data-action="install">${icon('download')}<span>安装应用</span></button>
+        ${showInstall ? `<button type="button" class="nav-item install-app" data-action="install">${icon('download')}<span>安装应用</span></button>` : ''}
         <a class="nav-item" href="/">${icon('back')}<span>返回家庭积分</span></a>
         <div class="sidebar-account"><span class="avatar">${html([...name][0])}</span><span><strong>${html(name)}</strong><small>子女账号</small></span></div>
       </div>
@@ -87,7 +87,7 @@ export function guest() {
       ${brand()}
       <div>
         <h1>打开你的书架</h1>
-        <p class="muted">用家庭积分的子女账号登录，继续上次的阅读。</p>
+        <p class="muted">登录家庭积分子女账号，书架、书签和积分会自动同步。</p>
         <form class="form-stack" data-form="login">
           <label>登录名<input name="username" autocomplete="username" autocapitalize="none" required maxlength="32"></label>
           <label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
@@ -151,64 +151,74 @@ function hero(book) {
   </section>`;
 }
 
-function bookCard(book) {
-  return `<button class="book-card" type="button" data-action="open-book" data-value="${book.id}">
+function bookCard(book, deleted) {
+  const title = html(book.title);
+  const copy = `
     ${cover(book)}
-    <span class="book-card-copy"><strong>${html(book.title)}</strong>
+    <span class="book-card-copy"><strong>${title}</strong>
       <span class="book-byline">${book.author ? html(book.author) + ' · ' : ''}${formatLabel(book)}</span>
-      ${progressBar(book)}
-      <span class="book-byline">已读 ${number(book.readPages)} / ${number(book.totalPages)} 页</span>
-    </span>
-    ${icon('chevron', 'book-arrow')}
-  </button>`;
+      ${deleted ? '' : `${progressBar(book)}<span class="book-byline">已读 ${number(book.readPages)} / ${number(book.totalPages)} 页</span>`}
+    </span>`;
+  const id = html(book.id);
+  const action = deleted ? '恢复' : '删除';
+  return `<article class="book-card">${deleted ? `<div class="book-card-body">${copy}</div>`
+    : `<button class="book-card-body" type="button" data-action="open-book" data-value="${id}" aria-label="打开《${title}》">${copy}</button>`}
+    <button type="button" class="book-action${deleted ? '' : ' book-action--delete'}"
+      data-action="${deleted ? 'restore-book' : 'delete-book'}" data-value="${id}" aria-label="${action}《${title}》">${action}</button>
+  </article>`;
 }
 
 export function library(shelf, filter) {
-  const books = shelf.books.filter((book) => filter === 'all' || (filter === 'paper' ? book.format === 'paper' : book.format !== 'paper'));
-  const filters = [['all', '全部'], ['ebook', '电子书'], ['paper', '纸质书']];
+  const deleted = filter === 'deleted';
+  const books = deleted ? (shelf.deletedBooks ?? [])
+    : shelf.books.filter((book) => filter === 'all' || (book.format === 'paper') === (filter === 'paper'));
+  const filters = [['all', '全部'], ['ebook', '电子书'], ['paper', '纸质书'], ['deleted', '已删除']];
+  const emptyTitle = { all: '书架还是空的', ebook: '还没有电子书', paper: '还没有纸质书', deleted: '没有已删除的书籍' };
+  const emptyNote = { all: '导入自己的电子书，或从公开书库搜索。', ebook: '导入自己的电子书，或从公开书库搜索。',
+    paper: '添加纸质书后，可以按页记录阅读和积分。' };
   return `${header('我的书架', dayFormatter.format(date(shelf.day)),
     button('网络搜书', 'go', { symbol: 'search', value: 'search' }) + button('导入电子书', 'import', { kind: 'primary', symbol: 'up' }))}
   <div class="overview-grid">${hero(shelf.books[0])}${readStats(shelf)}</div>
   <section class="library-list">
-    <div class="section-head"><div><h2>书架</h2><span>${number(shelf.books.length)} 本</span></div>
+    <div class="section-head"><div><h2>${deleted ? '已删除' : '书架'}</h2><span>${number(deleted ? books.length : shelf.books.length)} 本</span></div>
       ${button('添加纸质书', 'new-paper', { kind: 'soft', symbol: 'plus' })}
     </div>
     <div class="filters" aria-label="筛选书籍">${filters.map(([id, title]) =>
       `<button type="button" data-action="filter" data-value="${id}" aria-pressed="${id === filter}">${title}</button>`).join('')}</div>
-    ${books.length ? `<div class="book-grid">${books.map(bookCard).join('')}</div>` : `<div class="empty empty--inline">
+    ${books.length ? `<div class="book-grid">${books.map((book) => bookCard(book, deleted)).join('')}</div>` : `<div class="empty empty--inline">
       <span class="empty-icon">${icon(filter === 'paper' ? 'book' : 'shelf')}</span>
-      <div><strong>${filter === 'all' ? '书架还是空的' : filter === 'paper' ? '还没有纸质书' : '还没有电子书'}</strong>
-        <p>${filter === 'paper' ? '添加纸质书后，可以按页记录阅读和积分。' : '导入自己的电子书，或从公开书库搜索。'}</p></div>
+      <div><strong>${emptyTitle[filter]}</strong>${emptyNote[filter] ? `<p>${emptyNote[filter]}</p>` : ''}</div>
     </div>`}
   </section>`;
 }
 
 export function searchScreen(search) {
   const { query, source, page, pending, results, problem } = search;
-  const empty = query ? '没有找到符合条件的书籍' : '搜索书名或作者';
-  return `${header('网络搜书', '')}
+  const browsingLocal = source === 'local' && !query && results;
+  const empty = browsingLocal ? '本机书库暂无书籍' : query ? '没有找到符合条件的书籍' : '搜索书名或作者';
+  return `${header('网络搜书', '', button('本机书库', 'search-local', { symbol: 'shelf' })
+      + button('导入电子书', 'import', { kind: 'primary', symbol: 'up' }))}
     <section class="search-panel">
       <form class="search-form" data-form="search">
         <label class="search-input">${icon('search')}<span class="sr-only">书名或作者</span>
           <input type="search" name="query" placeholder="输入书名或作者" value="${html(query)}" maxlength="100" required></label>
         <label><span class="sr-only">书源</span><select name="source">${Object.entries(sourceLabels)
-          .sort(([a], [b]) => a === 'all' ? -1 : b === 'all' ? 1 : 0)
           .map(([value, label]) => `<option value="${value}"${source === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
         <button type="submit" class="button button--primary"${pending ? ' disabled' : ''}>${pending ? '搜索中…' : '搜索'}</button>
       </form>
-      ${!query ? `<div class="search-suggestions"><span>试试</span>${['Alice', 'Pride and Prejudice', '红楼梦'].map((value) =>
+      ${!query && !browsingLocal ? `<div class="search-suggestions"><span>试试</span>${['Alice', 'Pride and Prejudice', '红楼梦'].map((value) =>
         button(value, 'search-example', { kind: 'plain', value })).join('')}</div>` : ''}
     </section>
-    ${problem ? statusPage(problem) : pending ? statusPage('正在查询公开书源…') : `<section class="results-section">
-      ${query ? `<div class="section-head"><div><h2>搜索结果</h2><span>第 ${number(page)} 页</span></div></div>` : ''}
-      ${results?.unavailable.length ? `<p class="source-warning">${results.unavailable.map((provider) => sourceLabels[provider]).join('、')}暂时无法连接。</p>` : ''}
+    ${problem ? statusPage(problem) : pending ? statusPage('正在查找书籍…') : `<section class="results-section">
+      ${query || browsingLocal ? `<div class="section-head"><div><h2>${browsingLocal ? '本机书库' : '搜索结果'}</h2><span>第 ${number(page)} 页</span></div></div>` : ''}
+      ${results?.unavailable.length ? `<p class="source-warning">${results.unavailable.map((provider) => sourceLabels[provider]).join('、')}暂时无法连接。可查看本机书库或导入电子书。</p>` : ''}
       ${results?.results.length ? `<ul class="result-list">${results.results.map((item, index) => `<li>
         <div class="result-icon">${icon('book')}</div><div class="result-copy"><h3>${html(item.title)}</h3>
           <p>${item.author ? html(item.author) + ' · ' : ''}${sourceLabels[item.provider]}${item.language ? ' · ' + html(item.language) : ''}</p></div>
         <div class="result-actions"><a class="source-link" href="${html(item.url)}" target="_blank" rel="noopener noreferrer">原站 ${icon('external')}</a>
           ${button('加入书架', 'catalog-book', { symbol: 'plus', value: index })}</div>
       </li>`).join('')}</ul>` : `<div class="empty"><span class="empty-icon">${icon('search')}</span><strong>${empty}</strong>
-        <p>${query ? '可以换一种拼写，或选择其他书源。' : '搜索古腾堡计划的电子书和中文维基文库条目。'}</p></div>`}
+        <p>${browsingLocal ? '成功从在线书源取得的正文会保存到这里。' : query ? '可以换一种拼写，或选择其他书源。' : '可搜索本机书库、古腾堡计划及中文维基文库。'}</p></div>`}
       ${results && (results.more || page > 1) ? `<div class="pagination">
         ${button('上一页', 'search-page', { symbol: 'back', value: page - 1, disabled: page === 1 })}
         ${button('下一页', 'search-page', { symbol: 'arrow', value: page + 1, disabled: !results.more })}

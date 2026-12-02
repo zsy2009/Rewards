@@ -9,7 +9,7 @@ import { RequestError } from './domain.mjs';
 import { characterCount, chaptersFromStarts } from './reading-rules.mjs';
 
 export const maxBookBytes = 25 * 1024 * 1024;
-const maxTextLength = 6_000_000;
+export const maxBookTextLength = 6_000_000;
 const maxPages = 25_000;
 const formats = new Set(['txt', 'epub', 'pdf', 'mobi', 'azw', 'azw3', 'docx', 'fb2']);
 const kindleFormats = new Set(['mobi', 'azw', 'azw3']);
@@ -90,7 +90,7 @@ export function prepareBook({ title, author, sections, fixedPages = false }) {
     if (section.title) pendingTitle = label(section.title, 160);
     if (!fixedPages && pendingTitle && text.split('\n', 1)[0] === pendingTitle) text = text.slice(pendingTitle.length).trimStart();
     length += text.length;
-    if (length > maxTextLength) throw new RequestError(413, '书籍正文过长，请拆成几册再导入。');
+    if (length > maxBookTextLength) throw new RequestError(413, '书籍正文过长，请拆成几册再导入。');
     const words = characterCount(text);
     if (!words) continue;
     if (pendingTitle) {
@@ -335,7 +335,7 @@ async function pdf(bytes) {
       const text = items.map((item) => item.str === undefined ? '' : item.str + (item.hasEOL ? '\n' : ' ')).join('');
       page.cleanup();
       length += text.length;
-      if (length > maxTextLength) throw new RequestError(413, 'PDF 正文过长，请拆分后导入。');
+      if (length > maxBookTextLength) throw new RequestError(413, 'PDF 正文过长，请拆分后导入。');
       const firstLine = text.split(/\n/).find((line) => line.trim())?.trim() ?? '';
       const title = markers.get(number) || (!markers.size && isChapterLine(firstLine) ? firstLine : undefined);
       sections.push({ title, text, sourcePage: number });

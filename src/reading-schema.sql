@@ -15,6 +15,7 @@ BEGIN
         chapter_source varchar(6) NOT NULL CHECK (chapter_source IN ('none', 'import', 'ai', 'manual')),
         created_at varchar(24) NOT NULL,
         opened_at varchar(24) NULL,
+        deleted_at varchar(24) NULL,
         CHECK (last_page BETWEEN 1 AND total_pages),
         CHECK ((format = 'paper' AND words_per_page IS NOT NULL AND content_key IS NULL)
             OR (format <> 'paper' AND words_per_page IS NULL AND content_key IS NOT NULL))
@@ -93,4 +94,27 @@ BEGIN
         last_seen bigint NOT NULL,
         FOREIGN KEY (book_id, page_number) REFERENCES dbo.reading_pages(book_id, page_number)
     );
+END;
+
+IF COL_LENGTH(N'dbo.reading_books', N'deleted_at') IS NULL
+    ALTER TABLE dbo.reading_books ADD deleted_at varchar(24) NULL;
+
+IF NOT EXISTS (SELECT 1 FROM dbo.rewards_schema WHERE version = 4)
+BEGIN
+    DECLARE @activity_points_check sysname = (
+        SELECT name FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.activities')
+            AND parent_column_id = COLUMNPROPERTY(OBJECT_ID(N'dbo.activities'), N'points', 'ColumnId')
+    );
+    IF @activity_points_check IS NOT NULL
+    BEGIN
+        DECLARE @drop_points_check nvarchar(max) = N'ALTER TABLE dbo.activities DROP CONSTRAINT ' + QUOTENAME(@activity_points_check);
+        EXEC sys.sp_executesql @drop_points_check;
+    END;
+    ALTER TABLE dbo.activities ADD CONSTRAINT ck_activities_positive_points CHECK (points >= 1);
+
+    ALTER TABLE dbo.reading_events ADD chapter_starts nvarchar(max) NULL,
+        activity_id varchar(36) NULL REFERENCES dbo.activities(id);
+    CREATE INDEX reading_events_by_visit ON dbo.reading_events(child_id, book_id, visit_id, first_page);
+
+    INSERT INTO dbo.rewards_schema VALUES (4);
 END;

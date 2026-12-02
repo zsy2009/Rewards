@@ -242,7 +242,15 @@ export async function openStore(database = rewardsDatabase) {
           item.events = grouped.get(item.id) ?? [];
           item.amendments = amendments.get(item.id) ?? [];
         }
-        const todayPoints = activities.filter((item) => item.day === currentDay).reduce((total, item) => total + item.points, 0);
+        // A reading task uses the last saved date, while the overview counts points on the day they were earned.
+        const { readingDelta } = await first(db, `
+          SELECT COALESCE(SUM(IIF(e.day = @day, CONVERT(bigint, e.points), -CONVERT(bigint, e.points))), 0) AS readingDelta
+          FROM dbo.reading_events e JOIN dbo.activities a ON a.id = e.activity_id
+          WHERE e.child_id = @childId AND e.day <> a.day AND (e.day = @day OR a.day = @day)
+            AND NOT EXISTS (SELECT 1 FROM dbo.admin_record_changes c WHERE c.kind = 'task' AND c.target_id = a.id
+              AND JSON_VALUE(c.before_data, '$.day') <> JSON_VALUE(c.after_data, '$.day'))
+        `, { ...selected, day: currentDay });
+        const todayPoints = activities.filter((item) => item.day === currentDay).reduce((total, item) => total + item.points, Number(readingDelta));
         return {
           child, children, today: currentDay, todayPoints, balance: await balance(db, selected.childId),
           rateCents: await rate(db), activities, redemptions,
